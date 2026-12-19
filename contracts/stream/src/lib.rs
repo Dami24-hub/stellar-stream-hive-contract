@@ -297,9 +297,12 @@ impl StreamContract {
         Ok(())
     }
 
-    /// Returns the stream with `stream_id`, if it exists.
+    /// Returns the stream with `stream_id`, if it exists, with `status`
+    /// derived against the current ledger sequence.
     pub fn get_stream(env: Env, stream_id: u64) -> Option<Stream> {
-        storage::get_stream(&env, stream_id)
+        let mut stream = storage::get_stream(&env, stream_id)?;
+        stream.status = math::compute_status(&stream, env.ledger().sequence());
+        Some(stream)
     }
 
     /// Number of streams created by `sender`.

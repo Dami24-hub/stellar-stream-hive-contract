@@ -2056,3 +2056,408 @@ fn test_withdraw_max_with_positive_amount_publishes_exactly_one_event() {
         .to_xdr(&ctx.env, &ctx.stream.address),
     );
 }
+
+// ---------------------------------------------------------------------
+// Successive withdrawal payloads (#394), pause read-only checks (#386),
+// and recipient/sender index vs. direct lookup parity (#385)
+// ---------------------------------------------------------------------
+
+/// #394 — two successive valid withdrawals with distinct amounts emit
+/// distinct `Withdraw` events whose payloads carry each requested amount
+/// (not conflated with the previous withdrawal or the cumulative total).
+#[test]
+fn test_successive_withdrawals_emit_distinct_amount_payloads() {
+    use crate::events;
+    use soroban_sdk::{symbol_short, testutils::Events as _, vec, Event as _, IntoVal as _};
+
+    let ctx = setup();
+    let id = create_default_stream(&ctx, true);
+
+    let first_amount: i128 = 100_000;
+    let second_amount: i128 = 250_000;
+    let cumulative = first_amount + second_amount;
+    assert_ne!(first_amount, second_amount);
+    assert_ne!(second_amount, cumulative);
+
+    // First withdrawal at START + 300 (300_000 accrued).
+    set_ledger(&ctx, START + 300);
+    assert_eq!(ctx.stream.streamed_amount(&id), 300_000);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 300_000);
+
+    ctx.stream.withdraw(&ctx.recipient, &id, &first_amount);
+
+    let first_stream_events = contract_events(&ctx.env, &ctx.stream.address);
+    assert_eq!(
+        first_stream_events.len(),
+        1,
+        "first withdrawal must emit exactly one stream event"
+    );
+    let first_event = events::Withdraw {
+        stream_id: id,
+        recipient: ctx.recipient.clone(),
+        amount: first_amount,
+    }
+    .to_xdr(&ctx.env, &ctx.stream.address);
+    assert_eq!(first_stream_events[0], first_event);
+
+    let first_raw = (
+        ctx.stream.address.clone(),
+        (symbol_short!("withdraw"), id).into_val(&ctx.env),
+        (ctx.recipient.clone(), first_amount).into_val(&ctx.env),
+    );
+    assert_eq!(
+        ctx.env
+            .events()
+            .all()
+            .filter_by_contract(&ctx.stream.address),
+        vec![&ctx.env, first_raw]
+    );
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, first_amount);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 300_000 - first_amount);
+    assert_eq!(ctx.token.balance(&ctx.recipient), first_amount);
+
+    // Second withdrawal at START + 700 (700_000 accrued, 600_000 withdrawable).
+    set_ledger(&ctx, START + 700);
+    assert_eq!(ctx.stream.streamed_amount(&id), 700_000);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 700_000 - first_amount);
+
+    ctx.stream.withdraw(&ctx.recipient, &id, &second_amount);
+
+    let second_stream_events = contract_events(&ctx.env, &ctx.stream.address);
+    assert_eq!(
+        second_stream_events.len(),
+        1,
+        "second withdrawal must emit exactly one stream event"
+    );
+    let second_event = events::Withdraw {
+        stream_id: id,
+        recipient: ctx.recipient.clone(),
+        amount: second_amount,
+    }
+    .to_xdr(&ctx.env, &ctx.stream.address);
+    let cumulative_event = events::Withdraw {
+        stream_id: id,
+        recipient: ctx.recipient.clone(),
+        amount: cumulative,
+    }
+    .to_xdr(&ctx.env, &ctx.stream.address);
+
+    assert_eq!(second_stream_events[0], second_event);
+    assert_ne!(
+        second_stream_events[0], first_stream_events[0],
+        "second withdrawal payload must not repeat the first amount"
+    );
+    assert_ne!(
+        second_stream_events[0], cumulative_event,
+        "second withdrawal payload must report the requested amount, not cumulative withdrawn"
+    );
+
+    let second_raw = (
+        ctx.stream.address.clone(),
+        (symbol_short!("withdraw"), id).into_val(&ctx.env),
+        (ctx.recipient.clone(), second_amount).into_val(&ctx.env),
+    );
+    assert_eq!(
+        ctx.env
+            .events()
+            .all()
+            .filter_by_contract(&ctx.stream.address),
+        vec![&ctx.env, second_raw]
+    );
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, cumulative);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 700_000 - cumulative);
+    assert_eq!(ctx.token.balance(&ctx.recipient), cumulative);
+    assert_eq!(ctx.vault.balance_of_stream(&id), AMOUNT - cumulative);
+}
+
+/// #386 — pausing new stream creation rejects `create_stream` with
+/// `StreamError::Paused`, while read-only record, count, index, and
+/// balance/withdrawable queries remain available and accurate.
+#[test]
+fn test_pause_leaves_read_only_queries_available() {
+    let ctx = setup();
+    let id1 = create_default_stream(&ctx, true);
+    let id2 = create_default_stream(&ctx, false);
+
+    // Move to midpoint and record a partial withdrawal on stream 1 so
+    // non-zero `withdrawn` and distinct balances are verified under pause.
+    set_ledger(&ctx, START + (END - START) / 2);
+    let withdrawn_1 = AMOUNT / 4;
+    ctx.stream.withdraw(&ctx.recipient, &id1, &withdrawn_1);
+
+    let expected_1 = ctx.stream.get_stream(&id1);
+    let expected_2 = ctx.stream.get_stream(&id2);
+
+    ctx.stream.pause();
+    assert!(ctx.stream.is_paused());
+    assert_eq!(try_create(&ctx), Err(StreamError::Paused));
+    assert_eq!(
+        ctx.stream.try_get_stream(&3),
+        Err(Ok(StreamError::StreamNotFound)),
+        "rejected create_stream while paused must not allocate a stream"
+    );
+
+    // Stream counts remain accurate and unchanged.
+    assert_eq!(ctx.stream.count_streams_by_sender(&ctx.sender), 2);
+    assert_eq!(ctx.stream.count_streams_by_recipient(&ctx.recipient), 2);
+
+    // Direct record, status, and admin queries continue to succeed.
+    assert_eq!(ctx.stream.get_stream(&id1), expected_1);
+    assert_eq!(ctx.stream.get_stream(&id2), expected_2);
+    assert_eq!(ctx.stream.get_status(&id1), StreamStatus::Active);
+    assert_eq!(ctx.stream.get_status(&id2), StreamStatus::Active);
+    assert_eq!(ctx.stream.get_admin(), ctx.admin);
+
+    // Indexed and paginated reads continue to succeed.
+    let by_sender = ctx.stream.get_streams_by_sender(&ctx.sender);
+    assert_eq!(by_sender.len(), 2);
+    assert_eq!(by_sender.get(0).unwrap(), expected_1);
+    assert_eq!(by_sender.get(1).unwrap(), expected_2);
+
+    let by_recipient = ctx.stream.get_streams_by_recipient(&ctx.recipient);
+    assert_eq!(by_recipient.len(), 2);
+    assert_eq!(by_recipient.get(0).unwrap(), expected_1);
+    assert_eq!(by_recipient.get(1).unwrap(), expected_2);
+
+    let sender_page = ctx
+        .stream
+        .get_streams_by_sender_page(&ctx.sender, &0, &10);
+    assert_eq!(sender_page.len(), 2);
+    assert_eq!(sender_page.get(0).unwrap(), expected_1);
+    assert_eq!(sender_page.get(1).unwrap(), expected_2);
+
+    let recipient_page = ctx
+        .stream
+        .get_streams_by_recipient_page(&ctx.recipient, &0, &10);
+    assert_eq!(recipient_page.len(), 2);
+    assert_eq!(recipient_page.get(0).unwrap(), expected_1);
+    assert_eq!(recipient_page.get(1).unwrap(), expected_2);
+
+    // Balance and withdrawable queries remain accurate at the current ledger.
+    assert_eq!(ctx.stream.streamed_amount(&id1), AMOUNT / 2);
+    assert_eq!(ctx.stream.withdrawable_amount(&id1), AMOUNT / 2 - withdrawn_1);
+    assert_eq!(ctx.stream.streamed_amount(&id2), AMOUNT / 2);
+    assert_eq!(ctx.stream.withdrawable_amount(&id2), AMOUNT / 2);
+    assert_eq!(ctx.vault.balance_of_stream(&id1), AMOUNT - withdrawn_1);
+    assert_eq!(ctx.vault.balance_of_stream(&id2), AMOUNT);
+
+    // Advancing the ledger while still paused keeps live accrual queries accurate.
+    set_ledger(&ctx, START + 750);
+    assert!(ctx.stream.is_paused());
+    assert_eq!(ctx.stream.streamed_amount(&id1), 750_000);
+    assert_eq!(ctx.stream.withdrawable_amount(&id1), 750_000 - withdrawn_1);
+    assert_eq!(ctx.stream.streamed_amount(&id2), 750_000);
+    assert_eq!(ctx.stream.withdrawable_amount(&id2), 750_000);
+}
+
+fn find_stream_by_id(
+    streams: &soroban_sdk::Vec<crate::types::Stream>,
+    id: u64,
+) -> crate::types::Stream {
+    let mut found = None;
+    for s in streams.iter() {
+        if s.id == id {
+            assert!(found.is_none(), "duplicate stream id {id} in index");
+            found = Some(s);
+        }
+    }
+    found.unwrap_or_else(|| panic!("stream id {id} missing from index"))
+}
+
+fn assert_lookup_parity(
+    ctx: &TestCtx,
+    id: u64,
+    now: u32,
+    expected_status: StreamStatus,
+    expected_streamed: i128,
+    expected_withdrawable: i128,
+) {
+    let direct = ctx.stream.get_stream(&id);
+    let live_status = ctx.stream.get_status(&id);
+    let by_sender = ctx.stream.get_streams_by_sender(&ctx.sender);
+    let by_recipient = ctx.stream.get_streams_by_recipient(&ctx.recipient);
+    let by_sender_page = ctx
+        .stream
+        .get_streams_by_sender_page(&ctx.sender, &0, &10);
+    let by_recipient_page = ctx
+        .stream
+        .get_streams_by_recipient_page(&ctx.recipient, &0, &10);
+
+    assert_eq!(
+        ctx.stream.count_streams_by_sender(&ctx.sender),
+        by_sender.len()
+    );
+    assert_eq!(
+        ctx.stream.count_streams_by_recipient(&ctx.recipient),
+        by_recipient.len()
+    );
+
+    let from_sender = find_stream_by_id(&by_sender, id);
+    let from_recipient = find_stream_by_id(&by_recipient, id);
+    let from_sender_page = find_stream_by_id(&by_sender_page, id);
+    let from_recipient_page = find_stream_by_id(&by_recipient_page, id);
+
+    // Full record equality across direct, sender, recipient, and paginated reads.
+    assert_eq!(from_sender, direct);
+    assert_eq!(from_recipient, direct);
+    assert_eq!(from_sender_page, direct);
+    assert_eq!(from_recipient_page, direct);
+
+    // Stored fields match explicitly.
+    assert_eq!(from_sender.id, direct.id);
+    assert_eq!(from_recipient.id, direct.id);
+    assert_eq!(from_sender.sender, direct.sender);
+    assert_eq!(from_recipient.sender, direct.sender);
+    assert_eq!(from_sender.recipient, direct.recipient);
+    assert_eq!(from_recipient.recipient, direct.recipient);
+    assert_eq!(from_sender.token, direct.token);
+    assert_eq!(from_recipient.token, direct.token);
+    assert_eq!(from_sender.total_amount, direct.total_amount);
+    assert_eq!(from_recipient.total_amount, direct.total_amount);
+    assert_eq!(from_sender.withdrawn, direct.withdrawn);
+    assert_eq!(from_recipient.withdrawn, direct.withdrawn);
+    assert_eq!(from_sender.start_ledger, direct.start_ledger);
+    assert_eq!(from_recipient.start_ledger, direct.start_ledger);
+    assert_eq!(from_sender.end_ledger, direct.end_ledger);
+    assert_eq!(from_recipient.end_ledger, direct.end_ledger);
+    assert_eq!(from_sender.cliff_ledger, direct.cliff_ledger);
+    assert_eq!(from_recipient.cliff_ledger, direct.cliff_ledger);
+    assert_eq!(from_sender.cancellable, direct.cancellable);
+    assert_eq!(from_recipient.cancellable, direct.cancellable);
+    assert_eq!(from_sender.created_at, direct.created_at);
+    assert_eq!(from_recipient.created_at, direct.created_at);
+    assert_eq!(from_sender.cancelled_at_ledger, direct.cancelled_at_ledger);
+    assert_eq!(
+        from_recipient.cancelled_at_ledger,
+        direct.cancelled_at_ledger
+    );
+
+    // Derived status and accrual fields match across all read paths.
+    assert_eq!(live_status, expected_status);
+    assert_eq!(direct.status, expected_status);
+    assert_eq!(from_sender.status, expected_status);
+    assert_eq!(from_recipient.status, expected_status);
+    assert_eq!(crate::math::compute_status(&direct, now), expected_status);
+    assert_eq!(
+        crate::math::compute_status(&from_sender, now),
+        expected_status
+    );
+    assert_eq!(
+        crate::math::compute_status(&from_recipient, now),
+        expected_status
+    );
+
+    assert_eq!(ctx.stream.streamed_amount(&id), expected_streamed);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), expected_withdrawable);
+    assert_eq!(
+        crate::math::streamed_amount(&direct, now),
+        Ok(expected_streamed)
+    );
+    assert_eq!(
+        crate::math::streamed_amount(&from_sender, now),
+        Ok(expected_streamed)
+    );
+    assert_eq!(
+        crate::math::streamed_amount(&from_recipient, now),
+        Ok(expected_streamed)
+    );
+    assert_eq!(
+        crate::math::withdrawable_amount(&direct, now),
+        Ok(expected_withdrawable)
+    );
+    assert_eq!(
+        crate::math::withdrawable_amount(&from_sender, now),
+        Ok(expected_withdrawable)
+    );
+    assert_eq!(
+        crate::math::withdrawable_amount(&from_recipient, now),
+        Ok(expected_withdrawable)
+    );
+}
+
+/// #385 — at each fixed ledger checkpoint, fetching a stream via recipient
+/// index, sender index, paginated indexes, and direct lookup yields identical
+/// stored and derived fields.
+#[test]
+fn test_recipient_sender_and_direct_lookup_match_at_same_checkpoint() {
+    let ctx = setup();
+    let id1 = create_default_stream(&ctx, true);
+    let id2 = ctx.stream.create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &START,
+        &END,
+        &(START + 250),
+        &false,
+    );
+
+    // Checkpoint 1: Pending (before start_ledger).
+    let pending_ledger = START - 1;
+    set_ledger(&ctx, pending_ledger);
+    assert_lookup_parity(&ctx, id1, pending_ledger, StreamStatus::Pending, 0, 0);
+    assert_lookup_parity(&ctx, id2, pending_ledger, StreamStatus::Pending, 0, 0);
+
+    // Checkpoint 2: Active after a partial withdrawal on stream 1.
+    let active_ledger = START + 500;
+    set_ledger(&ctx, active_ledger);
+    let withdrawn_1 = AMOUNT / 4;
+    ctx.stream.withdraw(&ctx.recipient, &id1, &withdrawn_1);
+    assert_lookup_parity(
+        &ctx,
+        id1,
+        active_ledger,
+        StreamStatus::Active,
+        500_000,
+        500_000 - withdrawn_1,
+    );
+    assert_lookup_parity(
+        &ctx,
+        id2,
+        active_ledger,
+        StreamStatus::Active,
+        500_000,
+        500_000,
+    );
+
+    // Checkpoint 3: Stream 1 cancelled mid-stream while stream 2 remains Active.
+    let cancel_ledger = START + 600;
+    set_ledger(&ctx, cancel_ledger);
+    ctx.stream.cancel_stream(&ctx.sender, &id1);
+    assert_lookup_parity(
+        &ctx,
+        id1,
+        cancel_ledger,
+        StreamStatus::Cancelled,
+        600_000,
+        600_000 - withdrawn_1,
+    );
+    assert_lookup_parity(
+        &ctx,
+        id2,
+        cancel_ledger,
+        StreamStatus::Active,
+        600_000,
+        600_000,
+    );
+
+    // Checkpoint 4: At end_ledger, stream 1 stays frozen/Cancelled and stream 2 is Completed.
+    set_ledger(&ctx, END);
+    assert_lookup_parity(
+        &ctx,
+        id1,
+        END,
+        StreamStatus::Cancelled,
+        600_000,
+        600_000 - withdrawn_1,
+    );
+    assert_lookup_parity(
+        &ctx,
+        id2,
+        END,
+        StreamStatus::Completed,
+        AMOUNT,
+        AMOUNT,
+    );
+}
