@@ -211,6 +211,11 @@ jobs:
             echo "| cargo | $CARGO_VERSION |"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Build every contract to the real deployment artifact
+        # Package names must match:
+        #   - [package].name in contracts/{vault,stream,registry}/Cargo.toml
+        #   - [workspace].members in the root Cargo.toml
+        #   - the build command in CONTRIBUTING.md ("Build, test, deploy")
+        # If you add or rename a contract, update all three places together.
         run: |
           CONTRACTS="stellar-stream-hive-vault stellar-stream-hive-stream stellar-stream-hive-registry"
           TARGET="wasm32v1-none"
