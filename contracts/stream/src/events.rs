@@ -24,14 +24,16 @@ use soroban_sdk::{contractevent, Address};
 /// - `(7) cancellable: bool`
 #[contractevent(data_format = "vec", topics = ["create", "stream_id"])]
 pub struct Create {
-    pub sender: Address,    // payload (0)
-    pub recipient: Address, // payload (1)
-    pub token: Address,     // payload (2)
-    pub total_amount: i128, // payload (3)
-    pub start_ledger: u32,  // payload (4)
-    pub end_ledger: u32,    // payload (5)
-    pub cliff_ledger: u32,  // payload (6)
-    pub cancellable: bool,  // payload (7)
+    /// Used as the second topic to allow indexed lookup by stream id.
+    pub stream_id: u64,
+    pub sender: Address,
+    pub recipient: Address,
+    pub token: Address,
+    pub total_amount: i128,
+    pub start_ledger: u32,
+    pub end_ledger: u32,
+    pub cliff_ledger: u32,
+    pub cancellable: bool,
 }
 
 /// Emitted when `withdraw` (or `withdraw_max` with a positive payout) succeeds.
