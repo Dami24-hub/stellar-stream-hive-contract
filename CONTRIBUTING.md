@@ -297,50 +297,78 @@ being checked, so a failing test is readable from the output alone.
 **Typed errors.** Use the generated `try_*` client methods, such as
 `try_create_stream`, when you need to assert on a specific error.
 
-**Ledger-dependent behaviour (#461).** Tests that depend on the current
-ledger sequence must not use wall-clock time or rely on whatever sequence
-number the test environment happens to start at. Set an explicit ledger
-checkpoint before the assertions that need it:
+## Fixture token precision and base units
+
+Soroban tokens store amounts as `i128` fixed-point integers. The number of
+decimal places is set by the token's `decimals` value and is not known to
+the contract — it is a convention between the token and its users. When you
+write a fixture token for tests you choose the precision; here is how to
+choose it correctly.
+
+**Zero-decimal token.** Set `decimals = 0`. One unit in the contract is
+one whole token. Use this when the test is about control flow, not amounts
+— for example checking that a non-recipient caller is rejected. Round
+numbers keep the test readable:
 
 ```rust
-env.ledger().set(LedgerInfo {
-    sequence_number: 1_000,
-    timestamp: 0,          // ignored by contract logic, but set it explicitly
-    ..env.ledger().get()
-});
+let total_amount: i128 = 1_000;   // 1 000 indivisible units
 ```
 
-Advance ledger deterministically inside the test using further
-`env.ledger().set(...)` calls. Never read `std::time` or seed test inputs
-from it. This keeps every test reproducible regardless of when it runs.
+**Seven-decimal token (XLM-like).** Set `decimals = 7`. One whole token
+equals `10_000_000` base units (`1e7`). Use this when the test exercises
+the streaming arithmetic and you want realistic rounding behaviour, for
+example verifying that `streamed_amount` rounds down correctly at a
+checkpoint:
 
-**Deployment-script fixture tests (#462).** Tests for `scripts/deploy.sh`
-(or any wrapper around it) must run without network access. Stub every
-Stellar CLI invocation so no real RPC call is made, isolate all file writes
-to a temporary directory, and do not touch `deployments/testnet.json` or
-any other committed deployment record. A recommended approach:
+```rust
+let total_amount: i128 = 90_000 * 10_i128.pow(7);   // 90 000 tokens, 7 decimals
+```
 
-1. Copy the script under test to `$TMPDIR` and replace the `stellar`
-   binary on `PATH` with a lightweight stub that records its arguments and
-   returns canned output.
-2. Point any file-output paths at a temp directory created with `mktemp -d`
-   and cleaned up with a `trap … EXIT`.
-3. Assert on the stub's captured arguments and the files written to the
-   temp directory. Leave the real `deployments/` files untouched.
+**Rule of thumb.** All values passed to and stored by the contracts are in
+base units (the smallest indivisible increment). Never divide by `10^decimals`
+before passing an amount to a contract function. The fixed-point Rust tests
+in `contracts/stream/src/math.rs` work directly in base units — if you pick
+`decimals = 7` for a test, multiply every human-readable token amount by
+`10_000_000` before using it as a function argument or expected value.
 
-**Wire-compatibility checklist (#463).** When a PR changes a public
-contract interface, review the following before merging:
+## Mock Vault vs real-Vault tests
 
-- **Method names.** Renaming an `#[contractfn]` or `#[contractimpl]` entry
-  point breaks all deployed callers silently — the host simply returns a
-  "function not found" error. Keep names stable or deploy as a new contract.
-- **Argument order.** Soroban encodes arguments positionally. Swapping two
-  parameters of the same type is not caught by the type-checker but will
-  misdirect funds or misidentify streams at runtime.
-- **Error representation.** `#[contracterror]` variants are encoded as
-  integers on the wire. Never reorder, remove, or renumber existing
-  variants; only append new ones at the end.
-- **Event types.** Soroban events are decoded by off-chain indexers using
-  the topic and data XDR layout. Adding, removing, or reordering fields in
-  an event struct is a breaking change for any indexer that depends on that
-  event.
+Tests that involve the vault contract can use two fixture styles, and
+choosing the wrong one leaves gaps.
+
+**Local mock Vault.** The stream-contract tests in
+`contracts/stream/src/tests/` register a lightweight in-process mock in
+place of the real vault WASM. Use this style for ordinary accounting —
+testing that `create_stream` stores the right fields, that `withdraw`
+accrues the correct amount, that cancellation freezes the streamed value,
+and that arithmetic edge cases (zero elapsed, full duration, cliff gating)
+behave correctly. The mock keeps the test fast and isolated: no cross-contract
+invocation overhead, no authorization plumbing for the vault's security
+boundary, and failures point directly at the stream logic.
+
+Example situations that fit a mock Vault:
+
+- Verifying the streaming math at a specific ledger checkpoint.
+- Asserting that `create_stream` rejects `start_ledger >= end_ledger`.
+- Checking that `withdraw` returns the right withdrawable amount after a
+  partial withdrawal.
+
+**Real-Vault test.** Deploy both the stream WASM and the vault WASM in the
+Soroban test environment and wire them together with `initialize`. Use this
+style whenever the correctness of the system depends on the boundary between
+the two contracts — the vault's `release`/`refund` authorization check, the
+token transfer actually moving funds, or any behaviour that only appears when
+both contracts execute in the same ledger. A mock cannot catch a mismatch
+between what the stream contract calls and what the vault contract actually
+accepts.
+
+Example situations that require a real Vault:
+
+- Proving that a non-stream-contract caller cannot trigger `release` or
+  `refund` (the load-bearing security property described in "The vault's
+  security boundary" above).
+- End-to-end `create` → `withdraw` flows that must confirm tokens left the
+  vault and arrived at the recipient's balance.
+- Any change to `authorize_and_pay` or the vault's initialization that
+  could silently break the stream contract's assumptions about the call
+  interface.
